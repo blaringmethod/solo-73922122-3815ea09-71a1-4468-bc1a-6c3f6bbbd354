@@ -17,10 +17,12 @@ import binascii
 import json
 import sqlite3
 import uuid
+from collections.abc import AsyncIterator
 from typing import Any
 
 from .db import DBError, connect, init_db
 from .pcm import pcm_duration_ms, validate_pcm
+from .wav import WavError, StreamingWavParser
 
 
 class BroadcastService:
@@ -34,6 +36,23 @@ class BroadcastService:
     def open(self) -> None:
         self._conn = connect(self.db_path)
         init_db(self._conn)
+        self._cleanup_orphan_uploads()
+
+    def _cleanup_orphan_uploads(self) -> None:
+        """进程重启后清理未挂接的 WAV 暂存：它们从未受理，直接丢弃。"""
+        conn = self._conn
+        assert conn is not None
+        rows = conn.execute(
+            "SELECT upload_id FROM correction_uploads WHERE state = 'receiving'"
+        ).fetchall()
+        for row in rows:
+            conn.execute(
+                "DELETE FROM correction_upload_blocks WHERE upload_id = ?",
+                (row["upload_id"],),
+            )
+        conn.execute(
+            "DELETE FROM correction_uploads WHERE state = 'receiving'"
+        )
 
     def close(self) -> None:
         if self._conn is not None:
@@ -107,6 +126,8 @@ class BroadcastService:
                 )
                 self.conn.execute("COMMIT")
             except DBError:
+                if self.conn.in_transaction:
+                    self.conn.execute("ROLLBACK")
                 raise
             except Exception:
                 self.conn.execute("ROLLBACK")
@@ -164,6 +185,8 @@ class BroadcastService:
                 )
                 self.conn.execute("COMMIT")
             except DBError:
+                if self.conn.in_transaction:
+                    self.conn.execute("ROLLBACK")
                 raise
             except Exception:
                 self.conn.execute("ROLLBACK")
@@ -174,6 +197,58 @@ class BroadcastService:
             "bytes": len(data),
             "duration_ms": pcm_duration_ms(data),
         }
+
+    def _validate_anchor_locked(
+        self, broadcast_id: str, after_index: int
+    ) -> sqlite3.Row:
+        """挂接前的统一锚点校验（JSON / WAV 两条提交路径共用）。
+
+        规则：播出未撤回；锚点是已上传的句末块；每处句末至多一条更正；
+        锚点句末尚未被播出机领出。调用方须已开启 IMMEDIATE 事务。
+        """
+        bc = self._get_broadcast(self.conn, broadcast_id)
+        if bc["withdrawn"]:
+            raise DBError(410, "播出已撤回，不再接收更正")
+
+        anchor = self.conn.execute(
+            "SELECT * FROM blocks WHERE broadcast_id = ? AND block_index = ?",
+            (broadcast_id, after_index),
+        ).fetchone()
+        if anchor is None:
+            raise DBError(
+                404,
+                f"锚点块 {after_index} 尚未上传，无法挂接更正",
+            )
+        if not anchor["is_sentence_end"]:
+            raise DBError(
+                400,
+                f"块 {after_index} 不是句末块，更正只能插在句末之后",
+            )
+
+        same_anchor = self.conn.execute(
+            "SELECT 1 FROM corrections WHERE broadcast_id = ? AND after_index = ?",
+            (broadcast_id, after_index),
+        ).fetchone()
+        if same_anchor is not None:
+            raise DBError(
+                409,
+                f"句末块 {after_index} 处已有更正，每处至多一条",
+            )
+
+        # 锚点句末块一旦已领出（无论当前处于主节目还是更正阶段），
+        # 新更正都无法再插到它后面
+        delivered_anchor = self.conn.execute(
+            "SELECT 1 FROM deliveries"
+            " WHERE broadcast_id = ? AND kind = 'main' AND block_index = ?"
+            " LIMIT 1",
+            (broadcast_id, after_index),
+        ).fetchone()
+        if delivered_anchor is not None:
+            raise DBError(
+                409,
+                f"锚点句末块 {after_index} 已领出，更正提交过晚，整条退回",
+            )
+        return anchor
 
     async def add_correction(
         self,
@@ -198,63 +273,13 @@ class BroadcastService:
         async with self._lock(broadcast_id):
             try:
                 self.conn.execute("BEGIN IMMEDIATE")
-                bc = self._get_broadcast(self.conn, broadcast_id)
-                if bc["withdrawn"]:
-                    self.conn.execute("ROLLBACK")
-                    raise DBError(410, "播出已撤回，不再接收更正")
-
-                anchor = self.conn.execute(
-                    "SELECT * FROM blocks WHERE broadcast_id = ? AND block_index = ?",
-                    (broadcast_id, after_index),
-                ).fetchone()
-                if anchor is None:
-                    self.conn.execute("ROLLBACK")
-                    raise DBError(
-                        404,
-                        f"锚点块 {after_index} 尚未上传，无法挂接更正",
-                    )
-                if not anchor["is_sentence_end"]:
-                    self.conn.execute("ROLLBACK")
-                    raise DBError(
-                        400,
-                        f"块 {after_index} 不是句末块，更正只能插在句末之后",
-                    )
-
-                same_anchor = self.conn.execute(
-                    "SELECT 1 FROM corrections WHERE broadcast_id = ? AND after_index = ?",
-                    (broadcast_id, after_index),
-                ).fetchone()
-                if same_anchor is not None:
-                    self.conn.execute("ROLLBACK")
-                    raise DBError(
-                        409,
-                        f"句末块 {after_index} 处已有更正，每处至多一条",
-                    )
-
-                # 时序：锚点已经播出（成为历史）后提交的更正无法再插播
-                if bc["next_phase"] == "main" and bc["next_main_idx"] > after_index:
-                    self.conn.execute("ROLLBACK")
-                    raise DBError(
-                        409,
-                        f"锚点块 {after_index} 已播出，更正提交过晚",
-                    )
-                if bc["next_phase"] == "correction":
-                    # 正在播更正：其锚点及之前的主块都已成历史
-                    active = self.conn.execute(
-                        "SELECT after_index FROM corrections WHERE id = ?",
-                        (bc["next_corr_row"],),
-                    ).fetchone()
-                    if active is not None and active["after_index"] >= after_index:
-                        self.conn.execute("ROLLBACK")
-                        raise DBError(
-                            409,
-                            f"锚点块 {after_index} 已播出，更正提交过晚",
-                        )
+                self._validate_anchor_locked(broadcast_id, after_index)
 
                 event_id = self._log_event(
                     self.conn,
                     "correction",
-                    {"after_index": after_index, "blocks": len(decoded)},
+                    {"after_index": after_index, "blocks": len(decoded),
+                     "source": "json"},
                     broadcast_id=broadcast_id,
                 )
                 inserted = self.conn.execute(
@@ -277,6 +302,8 @@ class BroadcastService:
                     )
                 self.conn.execute("COMMIT")
             except DBError:
+                if self.conn.in_transaction:
+                    self.conn.execute("ROLLBACK")
                 raise
             except Exception:
                 self.conn.execute("ROLLBACK")
@@ -286,6 +313,198 @@ class BroadcastService:
             "correction_id": correction_id,
             "after_index": after_index,
             "blocks": len(decoded),
+        }
+
+    # ---- WAV 流式更正上传 -----------------------------------------------
+
+    async def stream_correction_wav(
+        self,
+        broadcast_id: str,
+        after_index: int,
+        chunks: AsyncIterator[bytes],
+    ) -> dict[str, Any]:
+        """接收 WAV 更正：流式解析、按 1 秒切块逐块落库，挂接前整块不可见。
+
+        内存模型：解析器缓冲有界（头部 8 KiB 上限 + 凑块用的 <2 块 PCM），
+        音频块每凑够 1 秒立即写入 SQLite 暂存表，额外内存不随录音长度增长。
+        接收阶段不持有播出锁，播出机可继续领块；挂接瞬间才取锁做最终裁决。
+        """
+        # 提前确认播出存在（不持锁、不改数据），避免把整段录音白传一遍
+        if self.conn.execute(
+            "SELECT 1 FROM broadcasts WHERE id = ?", (broadcast_id,)
+        ).fetchone() is None:
+            raise DBError(404, f"播出 {broadcast_id} 不存在")
+
+        upload_id = f"up-{uuid.uuid4().hex}"
+        self.conn.execute(
+            "INSERT INTO correction_uploads"
+            "(upload_id, broadcast_id, after_index, state)"
+            " VALUES (?, ?, ?, 'receiving')",
+            (upload_id, broadcast_id, after_index),
+        )
+
+        async def sink(block_index: int, pcm: bytes) -> None:
+            # 每块独立自动提交落库：不累积在内存，崩溃后由重启清理回收
+            self.conn.execute(
+                "INSERT INTO correction_upload_blocks"
+                "(upload_id, block_index, pcm) VALUES (?, ?, ?)",
+                (upload_id, block_index, sqlite3.Binary(pcm)),
+            )
+            self.conn.execute(
+                "UPDATE correction_uploads"
+                " SET block_count = block_count + 1, pcm_bytes = pcm_bytes + ?"
+                " WHERE upload_id = ?",
+                (len(pcm), upload_id),
+            )
+
+        parser = StreamingWavParser(sink)
+        try:
+            async for chunk in chunks:
+                await parser.feed(chunk)
+            info = await parser.finish()
+        except WavError as exc:
+            # 空录音 / 格式不符 / 截断：整条退回，删暂存、不留待播更正
+            self._discard_upload(upload_id)
+            self._log_rejection(broadcast_id, after_index, upload_id, str(exc))
+            raise DBError(400, str(exc)) from exc
+        except Exception:
+            self._discard_upload(upload_id)
+            raise
+
+        return await self._commit_upload(upload_id, broadcast_id, after_index, info)
+
+    def _discard_upload(self, upload_id: str) -> None:
+        self.conn.execute(
+            "DELETE FROM correction_upload_blocks WHERE upload_id = ?",
+            (upload_id,),
+        )
+        self.conn.execute(
+            "DELETE FROM correction_uploads WHERE upload_id = ?", (upload_id,)
+        )
+
+    def _log_rejection(
+        self,
+        broadcast_id: str,
+        after_index: int,
+        upload_id: str,
+        reason: str,
+    ) -> None:
+        """记录退回流水。
+
+        接收阶段退回时没有打开事务，这里自行开一个短事务；
+        挂接阶段退回时调用方持有 IMMEDIATE 事务，只写 INSERT 随其一起提交。
+        """
+        own_transaction = self.conn.in_transaction
+        try:
+            if not own_transaction:
+                self.conn.execute("BEGIN IMMEDIATE")
+            self._log_event(
+                self.conn,
+                "wav_correction_rejected",
+                {
+                    "upload_id": upload_id,
+                    "after_index": after_index,
+                    "reason": reason,
+                },
+                broadcast_id=broadcast_id,
+            )
+            if not own_transaction:
+                self.conn.execute("COMMIT")
+        except Exception:
+            if not own_transaction and self.conn.in_transaction:
+                self.conn.execute("ROLLBACK")
+            # 记流水失败不能掩盖原始退回原因
+
+    async def _commit_upload(
+        self,
+        upload_id: str,
+        broadcast_id: str,
+        after_index: int,
+        info: dict[str, int],
+    ) -> dict[str, Any]:
+        """整份录音验完后的挂接裁决：取播出锁，失败则整条退回。"""
+        async with self._lock(broadcast_id):
+            try:
+                self.conn.execute("BEGIN IMMEDIATE")
+                try:
+                    self._validate_anchor_locked(broadcast_id, after_index)
+                except DBError as anchor_exc:
+                    # 退回流水随当前事务写入；锚点裁决保留原状态码（404/409/410）
+                    self._log_rejection(
+                        broadcast_id,
+                        after_index,
+                        upload_id,
+                        f"挂接时锚点校验失败（{anchor_exc.detail}），整条退回",
+                    )
+                    raise
+
+                event_id = self._log_event(
+                    self.conn,
+                    "wav_correction",
+                    {
+                        "upload_id": upload_id,
+                        "after_index": after_index,
+                        "blocks": info["blocks"],
+                        "pcm_bytes": info["pcm_bytes"],
+                        "duration_ms": info["duration_ms"],
+                    },
+                    broadcast_id=broadcast_id,
+                )
+                inserted = self.conn.execute(
+                    "INSERT INTO corrections"
+                    "(broadcast_id, after_index, submitted_seq) VALUES (?, ?, ?)",
+                    (broadcast_id, after_index, event_id),
+                )
+                correction_id = int(inserted.lastrowid)
+
+                staged = self.conn.execute(
+                    "SELECT block_index, pcm FROM correction_upload_blocks"
+                    " WHERE upload_id = ? ORDER BY block_index",
+                    (upload_id,),
+                ).fetchall()
+                last_index = info["blocks"] - 1
+                for row in staged:
+                    is_end = row["block_index"] == last_index  # 只有末块标句末
+                    self.conn.execute(
+                        "INSERT INTO correction_blocks"
+                        "(correction_id, block_index, pcm, is_sentence_end)"
+                        " VALUES (?, ?, ?, ?)",
+                        (
+                            correction_id,
+                            row["block_index"],
+                            row["pcm"],
+                            1 if is_end else 0,
+                        ),
+                    )
+                # 暂存已全部复制进正式表，回收暂存会话与其 BLOB
+                self.conn.execute(
+                    "DELETE FROM correction_upload_blocks WHERE upload_id = ?",
+                    (upload_id,),
+                )
+                self.conn.execute(
+                    "DELETE FROM correction_uploads WHERE upload_id = ?",
+                    (upload_id,),
+                )
+                self.conn.execute("COMMIT")
+            except DBError:
+                if self.conn.in_transaction:
+                    self.conn.execute("ROLLBACK")
+                    self._discard_upload(upload_id)
+                raise
+            except Exception:
+                if self.conn.in_transaction:
+                    self.conn.execute("ROLLBACK")
+                self._discard_upload(upload_id)
+                raise
+
+        return {
+            "status": "ok",
+            "correction_id": correction_id,
+            "upload_id": upload_id,
+            "after_index": after_index,
+            "blocks": info["blocks"],
+            "pcm_bytes": info["pcm_bytes"],
+            "duration_ms": info["duration_ms"],
         }
 
     async def seal(
@@ -324,6 +543,8 @@ class BroadcastService:
                 )
                 self.conn.execute("COMMIT")
             except DBError:
+                if self.conn.in_transaction:
+                    self.conn.execute("ROLLBACK")
                 raise
             except Exception:
                 self.conn.execute("ROLLBACK")
@@ -357,6 +578,8 @@ class BroadcastService:
                 )
                 self.conn.execute("COMMIT")
             except DBError:
+                if self.conn.in_transaction:
+                    self.conn.execute("ROLLBACK")
                 raise
             except Exception:
                 self.conn.execute("ROLLBACK")
@@ -456,6 +679,8 @@ class BroadcastService:
             )
             self.conn.execute("COMMIT")
         except DBError:
+            if self.conn.in_transaction:
+                self.conn.execute("ROLLBACK")
             raise
         except Exception:
             self.conn.execute("ROLLBACK")

@@ -32,6 +32,43 @@ def tone_b64(freq: float = 440.0, ms: int = 100) -> str:
     return base64.b64encode(tone_bytes(freq, ms)).decode("ascii")
 
 
+def build_wav(
+    pcm: bytes,
+    *,
+    sample_rate: int = SR,
+    bits: int = 16,
+    channels: int = 1,
+    audio_format: int = 1,
+    extra_riff: bytes = b"",
+) -> bytes:
+    """按 PCM WAV 标准布局打包（小端）。"""
+    fmt_body = struct.pack(
+        "<HHIIHH",
+        audio_format,
+        channels,
+        sample_rate,
+        sample_rate * channels * bits // 8,  # 字节率
+        channels * bits // 8,                # 块对齐
+        bits,
+    )
+    riff_size = 4 + (8 + len(fmt_body)) + (8 + len(pcm)) + len(extra_riff)
+    out = b"RIFF" + struct.pack("<I", riff_size) + b"WAVE"
+    out += b"fmt " + struct.pack("<I", len(fmt_body)) + fmt_body
+    out += b"data" + struct.pack("<I", len(pcm)) + pcm
+    out += extra_riff
+    return out
+
+
+def tone_wav(ms: int = 2500, freq: float = 440.0) -> bytes:
+    """整秒 + 零头的正弦音 WAV，默认 2.5 秒（末块不足 1 秒）。"""
+    return build_wav(tone_bytes(freq, ms))
+
+
+def iter_chunks(data: bytes, size: int = 4096):
+    for i in range(0, len(data), size):
+        yield data[i : i + size]
+
+
 @pytest.fixture()
 def db_path(tmp_path: Path) -> Path:
     return tmp_path / "radio.db"

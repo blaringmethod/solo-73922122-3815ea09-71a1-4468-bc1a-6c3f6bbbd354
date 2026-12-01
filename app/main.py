@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Query
+from fastapi import FastAPI, File, Form, Query, UploadFile
 from fastapi.responses import JSONResponse
 
 from .db import DBError
@@ -29,6 +29,11 @@ DESCRIPTION = """
 * 音块：16 kHz、16 位、单声道 PCM，单块不超过 1 秒（≤ 32000 字节），Base64 传输。
 * 主节目块序号 `block_index` 从 0 开始；更正一次传齐，锚定一个句末块，
   播完该句末块后整条插入，每处句末至多一条。
+* 更正支持两种提交：旧 JSON（Base64 块数组）照旧；
+  新 WAV 接口 `POST /broadcasts/{id}/corrections/wav` 直接上传
+  16 kHz/16 bit/单声道 PCM WAV，服务端流式按 1 秒切块、保留原样点，
+  末块可不足 1 秒且只有末块标句末；接收不阻塞领块，整份验完才挂接，
+  锚点已领出 / 已有更正 / 空录音 / 格式不符 / 截断一律整条退回。
 * 领块凭 `request_id`：同一请求号只在首次领到音块时推进播出进度，
   之后重放同一字节与同一全局播出序号 `seq`（`seq` 全局连续，从 0 开始）。
 * 缺块返回 `waiting`（不绑定请求号、不推进进度）；全部领完返回 `ended`。
@@ -38,7 +43,8 @@ DESCRIPTION = """
 ## /docs 演示流程
 1. `POST /broadcasts` 建播出；
 2. `POST /broadcasts/{id}/blocks` 逐块上传主节目（句末块置 `is_sentence_end=true`）；
-3. `POST /broadcasts/{id}/corrections` 在句末处挂更正（可在任意上传阶段提交）；
+3. `POST /broadcasts/{id}/corrections` 在句末处挂 JSON 更正，
+   或 `POST /broadcasts/{id}/corrections/wav` 直接选 WAV 文件上传（可在任意上传阶段提交）；
 4. `POST /broadcasts/{id}/seal` 封口；
 5. `POST /broadcasts/{id}/pull` 用不同 `request_id` 逐块领取，观察插播与续播；
 6. 重复同一 `request_id` 验证重放；`GET /broadcasts/{id}` 查进度；
@@ -83,6 +89,7 @@ def create_app() -> FastAPI:
                 "create": "POST /broadcasts",
                 "upload_block": "POST /broadcasts/{broadcast_id}/blocks",
                 "correction": "POST /broadcasts/{broadcast_id}/corrections",
+                "correction_wav": "POST /broadcasts/{broadcast_id}/corrections/wav",
                 "seal": "POST /broadcasts/{broadcast_id}/seal",
                 "withdraw": "POST /broadcasts/{broadcast_id}/withdraw",
                 "pull": "POST /broadcasts/{broadcast_id}/pull",
@@ -117,6 +124,45 @@ def create_app() -> FastAPI:
             body.after_index,
             [blk.model_dump() for blk in body.blocks],
         )
+
+    @app.post(
+        "/broadcasts/{broadcast_id}/corrections/wav",
+        tags=["broadcast"],
+    )
+    async def add_correction_wav(
+        broadcast_id: str,
+        after_index: int = Form(
+            ...,
+            description="主节目句末块的 block_index，更正整条插在它之后",
+        ),
+        file: UploadFile = File(
+            ...,
+            description=(
+                "16 kHz / 16 位 / 单声道 PCM WAV；服务端按 1 秒切块，"
+                "保留原样点，只有末块标记句末"
+            ),
+        ),
+    ):
+        """流式接收 WAV 更正：边收边切块落库，整份验完才挂接。
+
+        接收与校验不阻塞播出机领块；挂接时若锚点句末已领出或已有更正，
+        或录音为空 / 格式不符 / 截断，整条退回（400/409），不留待播更正。
+        """
+
+        async def chunk_stream():
+            # UploadFile 本身就是磁盘缓冲：每次只取 64 KiB，进程内存有界
+            while True:
+                chunk = await file.read(64 * 1024)
+                if not chunk:
+                    break
+                yield chunk
+
+        try:
+            return await app.state.service.stream_correction_wav(
+                broadcast_id, after_index, chunk_stream()
+            )
+        finally:
+            await file.close()
 
     @app.post(
         "/broadcasts/{broadcast_id}/seal",

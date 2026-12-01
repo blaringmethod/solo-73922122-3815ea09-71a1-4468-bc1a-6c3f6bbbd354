@@ -7,11 +7,12 @@
 
 流程：
   1. 建播出，上传 5 个主节目块（块 1、块 3 为句末）；
-  2. 在块 1、块 3 各挂一条更正（每处至多一条，一次传齐）；
-  3. 封口后逐块领取，观察顺序：主0 主1 更正A(2块) 主2 主3 更正B(1块) 主4 → ended；
+  2. 块 1 用旧 JSON 接口挂更正 A，块 3 用新 WAV 接口直接上传更正 B；
+  3. 封口后逐块领取，观察顺序：主0 主1 更正A(2块) 主2 主3 更正B → 主4 → ended；
   4. 同一请求号重放，验证字节与序号不变；
   5. 另建播出演示 waiting（缺块）与首块前撤回；
-  6. 打印受理事件流水。
+  6. 演示 WAV 退回（截断文件 400、不留更正、可重传）；
+  7. 打印受理事件流水。
 """
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ import struct
 import sys
 import urllib.error
 import urllib.request
+import uuid
 
 BASE_URL = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:8000"
 SR = 16000
@@ -38,6 +40,24 @@ def pcm_tone(freq: float, ms: int, amp: int = 8000) -> str:
     return base64.b64encode(bytes(frames)).decode("ascii")
 
 
+def pcm_tone_bytes(freq: float, ms: int, amp: int = 8000) -> bytes:
+    n = SR * ms // 1000
+    return b"".join(
+        struct.pack("<h", int(amp * math.sin(2 * math.pi * freq * i / SR)))
+        for i in range(n)
+    )
+
+
+def build_wav(pcm: bytes) -> bytes:
+    """打包 16 kHz/16 bit/单声道 PCM WAV（小端标准布局）。"""
+    fmt_body = struct.pack("<HHIIHH", 1, 1, SR, SR * 2, 2, 16)
+    riff_size = 4 + (8 + len(fmt_body)) + (8 + len(pcm))
+    out = b"RIFF" + struct.pack("<I", riff_size) + b"WAVE"
+    out += b"fmt " + struct.pack("<I", len(fmt_body)) + fmt_body
+    out += b"data" + struct.pack("<I", len(pcm)) + pcm
+    return out
+
+
 def call(method: str, path: str, body: dict | None = None) -> tuple[int, dict]:
     data = None
     headers = {"Accept": "application/json"}
@@ -49,6 +69,40 @@ def call(method: str, path: str, body: dict | None = None) -> tuple[int, dict]:
     )
     try:
         with urllib.request.urlopen(req, timeout=10) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        return exc.code, json.loads(exc.read().decode("utf-8"))
+
+
+def call_wav(path: str, after_index: int, wav: bytes, filename: str = "corr.wav"):
+    """multipart/form-data 上传 WAV（标准库手写，不依赖第三方）。"""
+    boundary = "----radio-boundary-" + uuid.uuid4().hex
+    parts = []
+    parts.append(f"--{boundary}\r\n".encode())
+    parts.append(
+        f'Content-Disposition: form-data; name="after_index"\r\n\r\n'.encode()
+    )
+    parts.append(f"{after_index}\r\n".encode())
+    parts.append(f"--{boundary}\r\n".encode())
+    parts.append(
+        f'Content-Disposition: form-data; name="file"; filename="{filename}"\r\n'
+        .encode()
+    )
+    parts.append(b"Content-Type: audio/wav\r\n\r\n")
+    parts.append(wav)
+    parts.append(f"\r\n--{boundary}--\r\n".encode())
+    data = b"".join(parts)
+    req = urllib.request.Request(
+        BASE_URL + path,
+        data=data,
+        headers={
+            "Content-Type": f"multipart/form-data; boundary={boundary}",
+            "Accept": "application/json",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
             return resp.status, json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         return exc.code, json.loads(exc.read().decode("utf-8"))
@@ -80,7 +134,7 @@ def main() -> None:
         )
         show(f"upload block {idx}", st, r)
 
-    print("\n[2] 挂两条更正：A 锚块1（2 个音块），B 锚块3（1 个音块）")
+    print("\n[2] 挂两条更正：A 走旧 JSON 接口锚块1（2 块）；B 走新 WAV 接口锚块3")
     st, r = call(
         "POST",
         "/broadcasts/demo-show/corrections",
@@ -92,20 +146,15 @@ def main() -> None:
             ],
         },
     )
-    show("correction A", st, r)
-    st, r = call(
-        "POST",
-        "/broadcasts/demo-show/corrections",
-        {
-            "after_index": 3,
-            "blocks": [
-                {"block_index": 0, "pcm_base64": pcm_tone(1200, 300)},
-            ],
-        },
-    )
-    show("correction B", st, r)
+    show("correction A (json)", st, r)
+    # 1.3 秒 WAV：服务端按 1 秒切成 2 块，只有末块（0.3 秒）标句末
+    wav_b = build_wav(pcm_tone_bytes(1200, 1300))
+    st, r = call_wav("/broadcasts/demo-show/corrections/wav", 3, wav_b)
+    show("correction B (wav upload)", st, r)
+    assert st == 200 and r["blocks"] == 2 and r["duration_ms"] == 1300
+    print("  ✅ WAV 自动切块：1.3 秒 → 2 块（1000ms + 300ms），仅末块标句末")
 
-    print("\n[3] 封口并逐块领取（期望顺序 M0 M1 A0 A1 M2 M3 B0 M4）")
+    print("\n[3] 封口并逐块领取（期望顺序 M0 M1 A0 A1 M2 M3 B0 B1 M4）")
     st, r = call("POST", "/broadcasts/demo-show/seal", {})
     show("seal", st, r)
 
@@ -136,7 +185,7 @@ def main() -> None:
         ("main", 0), ("main", 1),
         ("correction", 0), ("correction", 1),
         ("main", 2), ("main", 3),
-        ("correction", 0),
+        ("correction", 0), ("correction", 1),
         ("main", 4),
     ]
     print(f"  实际顺序: {order}")
@@ -153,7 +202,7 @@ def main() -> None:
     assert r1["pcm_base64"] == r2["pcm_base64"]
     st, state = call("GET", "/broadcasts/demo-show")
     show("state after replay (next_seq 不应增加)", st, state)
-    assert state["next_seq"] == 8
+    assert state["next_seq"] == 9
     print("  ✅ 重放返回相同字节与序号，进度未重复推进")
 
     print("\n[5] 新播出演示 waiting 与首块前撤回")
@@ -179,8 +228,28 @@ def main() -> None:
     assert st == 410
     print("  ✅ 撤回成功，后续领取返回 410")
 
-    print("\n[6] 受理事件流水（demo-show，最近 6 条）")
-    st, events = call("GET", "/broadcasts/demo-show/events?limit=6")
+    print("\n[6] WAV 退回演示：截断文件 400，不留待播更正，句末可重传")
+    call("POST", "/broadcasts", {"broadcast_id": "demo-wav-reject"})
+    call(
+        "POST",
+        "/broadcasts/demo-wav-reject/blocks",
+        {"block_index": 0, "pcm_base64": pcm_tone(440, 100), "is_sentence_end": True},
+    )
+    good_wav = build_wav(pcm_tone_bytes(500, 1000))
+    st, r = call_wav(
+        "/broadcasts/demo-wav-reject/corrections/wav", 0, good_wav[:-200]
+    )
+    show("截断 WAV 上传", st, r)
+    assert st == 400
+    st, state = call("GET", "/broadcasts/demo-wav-reject")
+    assert state["corrections"] == []
+    st, r = call_wav("/broadcasts/demo-wav-reject/corrections/wav", 0, good_wav)
+    show("同句末重传完整 WAV", st, r)
+    assert st == 200 and r["blocks"] == 1
+    print("  ✅ 截断整条退回且不占句末名额，重传受理")
+
+    print("\n[7] 受理事件流水（demo-show，最近 8 条）")
+    st, events = call("GET", "/broadcasts/demo-show/events?limit=8")
     for ev in events:
         print(f"  #{ev['id']} {ev['at']} {ev['kind']} {ev['detail']}")
 

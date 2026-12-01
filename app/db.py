@@ -75,6 +75,30 @@ CREATE TABLE IF NOT EXISTS events (
     detail     TEXT NOT NULL,
     at         TEXT NOT NULL DEFAULT (datetime('now'))
 );
+
+-- WAV 流式更正上传：接收会话（整块验完前对播出机不可见、不占句末名额）
+CREATE TABLE IF NOT EXISTS correction_uploads (
+    upload_id     TEXT PRIMARY KEY,
+    broadcast_id  TEXT NOT NULL,
+    after_index   INTEGER NOT NULL,
+    block_count   INTEGER NOT NULL DEFAULT 0,
+    pcm_bytes     INTEGER NOT NULL DEFAULT 0,
+    state         TEXT NOT NULL DEFAULT 'receiving', -- receiving | committed | rejected
+    created_at    TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- WAV 流式更正上传：逐块落库的 PCM（1 秒一块，内存不随录音长度增长）
+CREATE TABLE IF NOT EXISTS correction_upload_blocks (
+    upload_id    TEXT NOT NULL,
+    block_index  INTEGER NOT NULL,
+    pcm          BLOB NOT NULL,
+    PRIMARY KEY (upload_id, block_index)
+);
+
+CREATE INDEX IF NOT EXISTS idx_upload_blocks_id
+    ON correction_upload_blocks(upload_id);
+CREATE INDEX IF NOT EXISTS idx_uploads_bc
+    ON correction_uploads(broadcast_id);
 """
 
 
