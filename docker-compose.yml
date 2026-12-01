@@ -1,0 +1,20 @@
+services:
+  radio:
+    build: .
+    image: community-radio:latest
+    container_name: community-radio
+    ports:
+      - "8000:8000"
+    volumes:
+      - radio-data:/data
+    environment:
+      RADIO_DB_PATH: /data/radio.db
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/')"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+volumes:
+  radio-data:
